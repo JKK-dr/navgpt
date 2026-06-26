@@ -18,6 +18,8 @@ class BaseAgent(object):
                 output[-1]['llm_output'] = v['llm_output']
                 output[-1]['llm_thought'] = v['llm_thought']
                 output[-1]['llm_observation'] = v['llm_observation']
+                if 'induced_knowledge' in v:
+                    output[-1]['induced_knowledge'] = v['induced_knowledge']
         return output
 
     def rollout(self, **args):

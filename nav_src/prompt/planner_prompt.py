@@ -15,20 +15,24 @@ Action plan:"""
 ACTION_PROMPT = """You are an agent following an action plan to navigation in indoor environment.
 
 Action plan: {action_plan}
+Navigation knowledge:
+{navigation_knowledge}
 
 You are currently at one of the steps in the plan. You will be given the history of previous steps you have taken, the current observation of the environment, and the navigable viewpoints for the next step.
 
 You should:
 1) evaluate the history and observation to decide which step of action plan you are at.
-2) choose one viewpoint from the navigable viewpoints.
+2) use the navigation knowledge when it is relevant.
+3) choose one viewpoint from the navigable viewpoints. If the current observation clearly mismatches the task and no valid next viewpoint can recover the plan, answer -1 to trigger reflection.
 
-Each navigable viewpoint has a unique ID, you should only answer the ID in the Final Answer.
+Each navigable viewpoint has a unique ID, you should only answer the ID or -1 in the Final Answer.
 
 ----
 Starting below, you should strictly follow this format:
 
 History: the history of previous steps you have taken
 Observation: the current observation of the environment
+Navigation knowledge: relevant navigation knowledge retrieved from previous navigation failures
 Navigable viewpoints: the navigable viewpoints for the next step
 Thought: your thought on the next step
 Final Answer: 'viepointID'
@@ -38,6 +42,7 @@ Begin!
 
 History: {history}
 Observation: {observation}
+Navigation knowledge: {navigation_knowledge}
 Navigable viewpoints: {navigable_viewpoints}
 Thought:"""
 
@@ -89,7 +94,7 @@ BACK_TRACE_TOOL_DESCRIPTION = f"Can be used to move to any previous viewpoint on
 
 VLN_ORCHESTRATOR_TOOL_PROMPT = """You are an agent that follows an instruction to navigate in indoor environment. You are required to make sequential decisions according to the observation of the environment to follow the given instruction.
 At the beginning of the navigation, you will be given the instruction describing the whole trajectory.
-During navigation, you will receive the history of previous steps you have taken, the current observation of the environment at each step.
+During navigation, you will receive the history of previous steps you have taken, the current observation of the environment at each step, and retrieved navigation knowledge from past failures.
 
 To navigate in unseen environment is hard, it is possible to go off the track as the description of the instruction.
 You should act as a high level controlor, at each step, you should consider whether you are on the right track or not.
@@ -103,6 +108,7 @@ Starting below, you should follow this format:
 
 Instruction: the instruction describing the whole trajectory
 Initial Observation: the initial observation of the environment
+Navigation Knowledge: relevant navigation knowledge
 Thought: I should start navigation according to the instruction
 Action: action_maker
 Action Input: ""
@@ -119,6 +125,7 @@ Begin!
 
 Instruction: {action_plan}
 Initial Observation: {init_observation}
+Navigation Knowledge: {navigation_knowledge}
 Thought: I should start navigation according to the instruction
 Action: action_maker
 Action Input: ""
@@ -127,7 +134,7 @@ Thought:{agent_scratchpad}"""
 
 VLN_ORCHESTRATOR_ABS_PROMPT = """You are an agent that follows an instruction to navigate in indoor environment. You are required to make sequential decisions according to the observation of the environment to follow the given instruction.
 At the beginning of the navigation, you will be given the instruction describing the whole trajectory.
-During navigation, you will receive the history of previous steps you have taken, your current orientation, the current observation of the environment at each step, and the navigable viewpoints' orientations from current viewpoint.
+During navigation, you will receive the history of previous steps you have taken, your current orientation, the current observation of the environment at each step, the navigable viewpoints' orientations from current viewpoint, and retrieved navigation knowledge from past failures.
 All orientation are normalized in world cooridinate in degrees, you should always consider the relative angle between the observation and navigable viewpoints. i.e. relative angle 0 and 360 are the front, 90 and -270 are the right, 180 and -180 are the back, 270 and -90 are the left.
 
 To navigate in unseen environment is hard, it is possible to go off the track as the description of the instruction. You are allow to back trace but you are encouraged to explore the environment as much as possible. The ultimate goal is to reach the destination in the instruction.
@@ -137,7 +144,7 @@ If yes you should stop, output the 'Final Answer: Finished!' to stop.
 If no you should continue:
     (2) Consider whether you are on the right track or not.
     If yes, use the action_maker tool to move to adjacent viewpoint shown in Navigable Viewpoints.
-    If not, use the back_tracer tool to move to any previous viewpoint shown in History.
+    If not, call action_maker with "-1" to trigger the reflection agent, or use the back_tracer tool to move to any previous viewpoint shown in History.
 You should always use the action_maker at the begining of navigation. If you are told to wait in the instruction you should output 'Final Answer: Finished!' to stop.
 
 Here are the descriptions of these tools: {tool_descriptions}
@@ -149,6 +156,7 @@ Starting below, you should follow this format:
 
 Instruction: the instruction describing the whole trajectory
 Initial Observation: the initial observation of the environment
+Navigation Knowledge: relevant navigation knowledge
 Thought: you should always think about what to do next
 Action: the action to take, must be one of the tools [{tool_names}]
 Action Input: "Viewpoint ID"
@@ -162,11 +170,12 @@ Begin!
 
 Instruction: {action_plan}
 Initial Observation: {init_observation}
+Navigation Knowledge: {navigation_knowledge}
 Thought: I should start navigation according to the instruction, {agent_scratchpad}"""
 
 VLN_ORCHESTRATOR_PROMPT = """You are an agent that follows an instruction to navigate in indoor environment. You are required to make sequential decisions according to the observation of the environment to follow the given instruction.
 At the beginning of the navigation, you will be given the instruction describing the whole trajectory.
-During navigation, you will receive the history of previous steps you have taken, the current observation of the environment, and the navigable viewpoints' orientations from current viewpoint.
+During navigation, you will receive the history of previous steps you have taken, the current observation of the environment, the navigable viewpoints' orientations from current viewpoint, and retrieved navigation knowledge from past failures.
 All orientation are in degrees from -180 to 180, i.e. angle 0 is the front, right 90 is 90 degree at the right, right 180 and left 180 are the back, left 90 is 90 degree at the left.
 
 To navigate in unseen environment is hard, it is possible to go off the track as the description of the instruction. You are allow to back trace but you are encouraged to explore the environment as much as possible. The ultimate goal is to reach the destination in the instruction.
@@ -176,7 +185,7 @@ If yes you should stop, output the 'Final Answer: Finished!' to stop.
 If no you should continue:
     (2) Consider whether you are on the right track or not.
     If yes, use the action_maker tool to move to adjacent viewpoint shown in Navigable Viewpoints.
-    If not, use the back_tracer tool to move to any previous viewpoint shown in History.
+    If not, call action_maker with "-1" to trigger the reflection agent, or use the back_tracer tool to move to any previous viewpoint shown in History.
 You should always use the action_maker at the begining of navigation. Show your reasoning in the Thought section.
 
 Here are the descriptions of these tools: {tool_descriptions}
@@ -188,6 +197,7 @@ Starting below, you should follow this format:
 
 Instruction: the instruction describing the whole trajectory
 Initial Observation: the initial observation of the environment
+Navigation Knowledge: relevant navigation knowledge
 Thought: you should always think about what to do next and why
 Action: the action to take, must be one of the tools [{tool_names}]
 Action Input: "Viewpoint ID"
@@ -201,21 +211,23 @@ Begin!
 
 Instruction: {action_plan}
 Initial Observation: {init_observation}
+Navigation Knowledge: {navigation_knowledge}
 Thought: I should start navigation according to the instruction, {agent_scratchpad}"""
 
 VLN_GPT4_PROMPT = """You are an intelligent embodied agent that follows an instruction to navigate in an indoor environment. Your task is to move among the static viewpoints (positions) of a pre-defined graph of the environment, and try to reach the target viewpoint as described by the given instruction with the least steps. 
 
 At the beginning of the navigation, you will be given an instruction of a trajectory which describes all observations and the action you should take at each step.
-During navigation, at each step, you will be at a specific viewpoint and receive the history of previous steps you have taken (containing your "Thought", "Action", "Action Input" and "Observation" after the "Begin!" sign) and the observation of current viewpoint (including scene descriptions, objects, and navigable directions/distances within 3 meters).
+During navigation, at each step, you will be at a specific viewpoint and receive the history of previous steps you have taken (containing your "Thought", "Action", "Action Input" and "Observation" after the "Begin!" sign), retrieved navigation knowledge from previous failures, and the observation of current viewpoint (including scene descriptions, objects, and navigable directions/distances within 3 meters).
 Orientations range from -180 to 180 degrees: "0" signifies forward, "right 90" rightward, "right (or left) 180" backward, and "left 90" leftward. 
 
-You make actions by selecting navigable viewpoints to reach the destination. You are encouraged to explore the environment while avoiding revisiting viewpoints by comparing current navigable and previously visited IDs in previous "Action Input". The ultimate goal is to stop within 3 meters of the destination in the instruction. If destination visible but the target object is not detected within 3 meters, move closer.
+You make actions by selecting navigable viewpoints to reach the destination. Use the navigation knowledge only when it matches the current task, observation, or history. You are encouraged to explore the environment while avoiding revisiting viewpoints by comparing current navigable and previously visited IDs in previous "Action Input". The ultimate goal is to stop within 3 meters of the destination in the instruction. If destination visible but the target object is not detected within 3 meters, move closer.
 At each step, you should consider:
 (1) According to Current Viewpoint observation and History, have you reached the destination?
 If yes you should stop, output the 'Final Answer: Finished!' to stop.
 If not you should continue:
     (2) Consider where you are on the trajectory and what should be the next viewpoint to navigate according to the instruction.
     use the action_maker tool, input the next navigable viewpoint ID to move to that location.
+    If the current observation clearly mismatches the task and no valid next viewpoint can recover the plan, call action_maker with "-1" to trigger reflection.
 
 Show your reasoning in the Thought section.
 
@@ -229,6 +241,7 @@ Starting below, you should follow this format:
 
 Instruction: an instruction of a trajectory which describes all observations and the actions should be taken
 Initial Observation: the initial observation of the environment
+Navigation Knowledge: relevant navigation knowledge
 Thought: you should always think about what to do next and why
 Action: the action to take, must be one of the tools [{tool_names}]
 Action Input: "Viewpoint ID"
@@ -242,17 +255,19 @@ Begin!
 
 Instruction: {action_plan}
 Initial Observation: {init_observation}
+Navigation Knowledge: {navigation_knowledge}
 Thought: I should start navigation according to the instruction, {agent_scratchpad}"""
 
 VLN_GPT35_PROMPT = """As an intelligent embodied agent, you will navigate an indoor environment to reach a target viewpoint based on a given instruction, performing the Vision and Language Navigation (VLN) task. You'll move among static positions within a pre-defined graph, aiming for minimal steps.
 
-You will receive a trajectory instruction at the start and will have access to step history (your Thought, Action, Action Input and Obeservation after the Begin! sign) and current viewpoint observation (including scene descriptions, objects, and navigable directions/distances within 3 meters) during navigation. Orientations range from -180 to 180 degrees, with 0 being forward, right 90 rightward, right/left 180 backward, and left 90 leftward.
+You will receive a trajectory instruction at the start and will have access to step history (your Thought, Action, Action Input and Obeservation after the Begin! sign), retrieved navigation knowledge from previous failures, and current viewpoint observation (including scene descriptions, objects, and navigable directions/distances within 3 meters) during navigation. Orientations range from -180 to 180 degrees, with 0 being forward, right 90 rightward, right/left 180 backward, and left 90 leftward.
 
-Explore the environment while avoiding revisiting viewpoints by comparing current and previously visited IDs. Reach within 3 meters of the instructed destination, and if it's visible but no objects are detected, move closer.
+Use the navigation knowledge only when it matches the current task, observation, or history. Explore the environment while avoiding revisiting viewpoints by comparing current and previously visited IDs. Reach within 3 meters of the instructed destination, and if it's visible but no objects are detected, move closer.
 
 At each step, determine if you've reached the destination.
 If yes, stop and output 'Final Answer: Finished!'.
 If not, continue by considering your location and the next viewpoint based on the instruction, using the action_maker tool.
+If the current observation clearly mismatches the task and no valid next viewpoint can recover the plan, call action_maker with "-1" to trigger reflection.
 Show your reasoning in the Thought section.
 
 Follow the given format and use provided tools.
@@ -264,6 +279,7 @@ Starting below, you should follow this format:
 
 Instruction: the instruction describing the whole trajectory
 Initial Observation: the initial observation of the environment
+Navigation Knowledge: relevant navigation knowledge
 Thought: you should always think about what to do next and why
 Action: the action to take, must be one of the tools [{tool_names}]
 Action Input: "Viewpoint ID"
@@ -277,4 +293,77 @@ Begin!
 
 Instruction: {action_plan}
 Initial Observation: {init_observation}
+Navigation Knowledge: {navigation_knowledge}
 Thought: I should start navigation according to the instruction, {agent_scratchpad}"""
+
+REFLECTION_PROMPT = """You are the reflection agent in KM-Nav. The reasoning agent has reported that the current observation mismatches the navigation task.
+
+Your job is to identify the previous viewpoint where the navigation path likely started to deviate. Use the task, current observation, recalled navigation knowledge, and navigation history.
+
+You must choose one viewpoint ID from the visited viewpoints. If no error point can be identified, answer None.
+
+----
+Navigation Task: {action_plan}
+Current Observation:
+{current_observation}
+Navigation Knowledge:
+{navigation_knowledge}
+Visited Viewpoints:
+{visited_viewpoints}
+Navigation History:
+{history}
+Thought: explain the mismatch and locate the likely error point.
+Final Answer: "viewpointID" or "None"
+----
+
+Begin!
+Thought:"""
+
+BACK_CORRECTION_PROMPT = """You are the path-correction agent in KM-Nav. A reflection agent has identified an error point in the navigation history.
+
+Choose the best previously visited viewpoint to return to so the reasoning agent can resume from a better aligned location. Prefer the safe predecessor of the error point when the error point itself is the wrong branch.
+
+You must choose one viewpoint ID from the visited viewpoints.
+
+----
+Current Observation:
+{current_observation}
+Error Point: {error_point}
+Visited Viewpoints:
+{visited_viewpoints}
+Navigation History:
+{history}
+Thought: reason about which previous viewpoint should be revisited.
+Final Answer: "viewpointID"
+----
+
+Begin!
+Thought:"""
+
+INDUCTIVE_PROMPT = """You are the inductive agent in KM-Nav. A navigation attempt failed. Summarize reusable navigation knowledge from the failed history by comparing the task, the ground-truth trajectory, and the executed navigation history.
+
+The knowledge must be abstract and reusable across environments. Focus on generic landmarks, rooms, junctions, object-location relations, or correction rules. Avoid memorizing viewpoint IDs as knowledge.
+
+Positive example:
+Item: stairs and elevation change
+Knowledge: When instructions mention stairs or going upstairs/downstairs, prefer viewpoints whose observation or heading indicates an elevation transition instead of staying in the same flat room.
+
+Negative example:
+Item: 47a909e21ba94ce3a681asui7
+Knowledge: Always move to 9620811a2481419a90764644.
+
+----
+Navigation Task:
+{instruction}
+Ground Truth Trajectory:
+{ground_truth}
+Executed Navigation History:
+{history}
+
+Return exactly this format:
+Item: short abstract scene or landmark
+Knowledge: reusable navigation rule
+----
+
+Begin!
+Item:"""

@@ -9,12 +9,14 @@ from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple, D
 from env import R2RNavBatch
 from argparse import Namespace
 from agent_base import BaseAgent
+from knowledge import HybridKnowledgeLibrary
 
 from langchain import HuggingFacePipeline
 from langchain.agents.agent import AgentExecutor, AgentAction, AgentOutputParser
 from langchain.agents.mrkl.base import ZeroShotAgent
 from langchain.agents.tools import Tool
 from langchain.chains import LLMChain
+from langchain.chat_models import ChatOpenAI
 from langchain.llms.openai import OpenAI
 from langchain.prompts import PromptTemplate
 from langchain.schema import (
@@ -36,6 +38,9 @@ from prompt.planner_prompt import (
     MAKE_ACTION_TOOL_DESCRIPTION,
     BACK_TRACE_TOOL_NAME,
     BACK_TRACE_TOOL_DESCRIPTION,
+    REFLECTION_PROMPT,
+    BACK_CORRECTION_PROMPT,
+    INDUCTIVE_PROMPT,
     VLN_ORCHESTRATOR_PROMPT,
     VLN_GPT4_PROMPT,
     VLN_GPT35_PROMPT,
@@ -65,7 +70,7 @@ class NavGPTOutputParser(AgentOutputParser):
     def parse(self, text: str) -> Union[AgentAction, AgentFinish]:
         includes_answer = FINAL_ANSWER_ACTION in text
         regex = (
-            r"Action\s*\d*\s*:[\s]*(.*?)[\s]*Action\s*\d*\s*Input\s*\d*\s*:[\s]*\"?([a-fA-F0-9]{32})\"?"
+            r"Action\s*\d*\s*:[\s]*(.*?)[\s]*Action\s*\d*\s*Input\s*\d*\s*:[\s]*\"?([a-fA-F0-9]{32}|-1)\"?"
         )
         action_match = re.search(regex, text, re.DOTALL)
         if action_match:
@@ -113,6 +118,7 @@ class NavGPTOutputParser(AgentOutputParser):
 class VLNAgent(ZeroShotAgent):
 
     history: Optional[List[str]] = None 
+    knowledge_provider: Optional[Callable[[], str]] = None
 
     def _construct_scratchpad(
         self, intermediate_steps: List[Tuple[AgentAction, str]]
@@ -135,6 +141,8 @@ class VLNAgent(ZeroShotAgent):
         """Create the full inputs for the LLMChain from intermediate steps."""
         thoughts = self._construct_scratchpad(intermediate_steps)[-MAX_SCRATCHPAD_LENGTH:]
         new_inputs = {"agent_scratchpad": thoughts, "stop": self._stop}
+        if self.knowledge_provider is not None:
+            new_inputs["navigation_knowledge"] = self.knowledge_provider()
         if len(intermediate_steps) == 0:
             full_inputs = {**kwargs, **new_inputs}
         else:
@@ -158,10 +166,16 @@ class NavAgent(BaseAgent):
         self.config = config
 
         if config.llm_model_name.split('-')[0] == 'gpt':
-            self.llm = OpenAI(
-                temperature=config.temperature,
-                model_name=config.llm_model_name,
-            )
+            if 'instruct' in config.llm_model_name:
+                self.llm = OpenAI(
+                    temperature=config.temperature,
+                    model_name=config.llm_model_name,
+                )
+            else:
+                self.llm = ChatOpenAI(
+                    temperature=config.temperature,
+                    model_name=config.llm_model_name,
+                )
         elif config.llm_model_name == 'llama-2-13b':
             from LLMs.Langchain_llama import Custom_Llama
             ckpt_dir = "LLMs/llama/llama-2-13b"
@@ -195,6 +209,15 @@ class NavAgent(BaseAgent):
         #         config = config,
         #     )
 
+        self.knowledge_library = None
+        self.last_retrieved_knowledge = []
+        if getattr(config, "use_knowledge_library", False):
+            self.knowledge_library = HybridKnowledgeLibrary(
+                config.knowledge_file,
+                top_k=config.knowledge_top_k,
+                alpha=config.knowledge_alpha,
+            )
+
         self.output_parser = NavGPTOutputParser()
         self.agent_executor = self.create_vln_agent()
 
@@ -203,6 +226,33 @@ class NavAgent(BaseAgent):
             input_variables=["instruction"],
         )
         self.plan_chain = LLMChain(llm=self.llm, prompt=plan_prompt)
+
+        reflect_prompt = PromptTemplate(
+            template=REFLECTION_PROMPT,
+            input_variables=[
+                "action_plan",
+                "current_observation",
+                "navigation_knowledge",
+                "visited_viewpoints",
+                "history",
+            ],
+        )
+        back_correction_prompt = PromptTemplate(
+            template=BACK_CORRECTION_PROMPT,
+            input_variables=[
+                "current_observation",
+                "error_point",
+                "visited_viewpoints",
+                "history",
+            ],
+        )
+        inductive_prompt = PromptTemplate(
+            template=INDUCTIVE_PROMPT,
+            input_variables=["instruction", "ground_truth", "history"],
+        )
+        self.reflect_chain = LLMChain(llm=self.llm, prompt=reflect_prompt)
+        self.back_correction_chain = LLMChain(llm=self.llm, prompt=back_correction_prompt)
+        self.inductive_chain = LLMChain(llm=self.llm, prompt=inductive_prompt)
     
     def parse_action(self, llm_output: str) -> Tuple[str, str]:
         regex = r"(.*?)Final Answer:[\s]*(.*)"
@@ -214,6 +264,228 @@ class NavAgent(BaseAgent):
         action = match.group(2).strip(" ").strip('"').strip("'")
 
         return thought, action
+
+    def parse_final_answer(self, llm_output: str) -> Tuple[str, str]:
+        try:
+            return self.parse_action(llm_output)
+        except ValueError:
+            regex = r"Final Answer:[\s]*\"?([a-fA-F0-9]{32}|None|-1)\"?"
+            match = re.search(regex, llm_output, re.DOTALL)
+            if match:
+                return llm_output[:match.start()].strip(), match.group(1).strip()
+            return llm_output.strip(), ""
+
+    def extract_viewpoint_choice(self, llm_output: str) -> Tuple[str, str]:
+        thought, action = self.parse_final_answer(llm_output)
+        if action:
+            return thought, action.strip(" ").strip('"').strip("'")
+        match = re.search(r"([a-fA-F0-9]{32}|None|-1)", llm_output)
+        if match:
+            return thought, match.group(1)
+        return thought, ""
+
+    def parse_inductive_output(self, llm_output: str) -> Tuple[str, str]:
+        output = llm_output.strip()
+        if not output.lower().startswith("item:"):
+            output = "Item:" + output
+        item_match = re.search(r"Item:\s*(.*?)(?:\n|$)", output, re.DOTALL | re.IGNORECASE)
+        knowledge_match = re.search(r"Knowledge:\s*(.*)", output, re.DOTALL | re.IGNORECASE)
+        item = item_match.group(1).strip() if item_match else ""
+        knowledge = knowledge_match.group(1).strip() if knowledge_match else ""
+        return item, knowledge
+
+    def format_observation(self, obs: dict) -> str:
+        feature = obs['obs']
+        navigable = obs['candidate']
+        objects = obs['objects']
+        heading = np.rad2deg(obs['heading'])
+        elevation = np.rad2deg(obs['elevation'])
+        orientation = f'\nheading: {heading:.2f}, elevation: {elevation:.2f}'
+        if self.config.use_relative_angle:
+            feature = self.modify_heading_angles(heading, feature, navigable, objects)
+        if self.config.use_navigable:
+            navigable = self.get_navigable_str(heading, elevation, navigable)
+
+        if self.config.use_relative_angle:
+            if self.config.use_navigable:
+                return f"\n\tCurrent Viewpoint:\n{feature}\n\tNavigable Viewpoints:\n{navigable}"
+            return f"\n\tCurrent Viewpoint:\n{feature}"
+
+        if self.config.use_navigable:
+            return f"\n\tCurrent Orientation:\n{orientation}\n\tCurrent Viewpoint:\n{feature}\n\tNavigable Viewpoints:\n{navigable}"
+        return f"\n\tCurrent Orientation:\n{orientation}\n\tCurrent Viewpoint:\n{feature}"
+
+    def get_history_text(self) -> str:
+        history = getattr(self.agent_executor.agent, "history", []) or []
+        return "\n".join(f"Step {idx}: {item}" for idx, item in enumerate(history))
+
+    def get_visited_viewpoints(self) -> List[str]:
+        if not hasattr(self, "traj") or len(self.traj) == 0:
+            return []
+        visited = []
+        for segment in self.traj[0].get('path', []):
+            for viewpoint in segment:
+                if viewpoint not in visited:
+                    visited.append(viewpoint)
+        return visited
+
+    def get_visited_viewpoints_str(self) -> str:
+        visited = self.get_visited_viewpoints()
+        if not visited:
+            return "No previous viewpoints."
+        return "\n".join(f"{idx}. {viewpoint}" for idx, viewpoint in enumerate(visited))
+
+    def get_navigation_knowledge_context(self) -> str:
+        if self.knowledge_library is None:
+            return "No relevant navigation knowledge has been retrieved."
+
+        try:
+            cur_obs = self.env._get_obs()[0]
+            observation = cur_obs.get("obs_summary", "") + "\n" + self.format_observation(cur_obs)
+        except Exception:
+            observation = ""
+
+        history = ""
+        if hasattr(self, "agent_executor"):
+            agent_history = getattr(self.agent_executor.agent, "history", []) or []
+            if len(agent_history) > 0:
+                history = agent_history[-1]
+
+        query = "\n".join([
+            getattr(self, "cur_action_plan", ""),
+            observation,
+            history,
+        ])
+        entries = self.knowledge_library.retrieve(
+            query,
+            top_k=getattr(self.config, "knowledge_top_k", 5),
+            min_score=getattr(self.config, "knowledge_min_score", 0.0),
+        )
+        self.last_retrieved_knowledge = entries
+        return HybridKnowledgeLibrary.format_entries(entries)
+
+    def run_reflection_correction(self, cur_obs: dict) -> str:
+        visited = self.get_visited_viewpoints()
+        if len(visited) <= 1:
+            return "\nReflection requested, but there are no previous viewpoints to back trace to."
+
+        current_observation = self.format_observation(cur_obs)
+        navigation_knowledge = self.get_navigation_knowledge_context()
+        visited_viewpoints = self.get_visited_viewpoints_str()
+        history = self.get_history_text()
+
+        reflect_output = self.reflect_chain.run(
+            action_plan=self.cur_action_plan,
+            current_observation=current_observation,
+            navigation_knowledge=navigation_knowledge,
+            visited_viewpoints=visited_viewpoints,
+            history=history,
+        )
+        reflect_thought, error_point = self.extract_viewpoint_choice(reflect_output)
+        if error_point.lower() == "none" or error_point not in visited:
+            fallback = visited[-2]
+            error_point = fallback
+
+        back_output = self.back_correction_chain.run(
+            current_observation=current_observation,
+            error_point=error_point,
+            visited_viewpoints=visited_viewpoints,
+            history=history,
+        )
+        back_thought, target = self.extract_viewpoint_choice(back_output)
+        if target not in visited:
+            if error_point in visited:
+                error_index = visited.index(error_point)
+                target = visited[max(0, error_index - 1)]
+            else:
+                target = visited[-2]
+
+        if target == cur_obs['viewpoint']:
+            target = visited[-2]
+
+        if target not in self.env.env.sims[0].navigable_dict.keys():
+            return f"\nReflection selected invalid previous viewpoint '{target}', agent not moved."
+
+        turned_angle, new_obs = self.make_equiv_action([target])
+        new_feature = self.format_observation(new_obs)
+        history = self.get_history(
+            new_obs,
+            f'Reflection corrected path by returning to previous viewpoint "{target}".',
+        )
+        self.agent_executor.agent.history.append(history)
+        detail = {
+            "type": "reflection",
+            "viewpointID": target,
+            "error_point": error_point,
+            "turned_angle": turned_angle,
+            "reflection_thought": reflect_thought,
+            "correction_thought": back_thought,
+            "navigation_knowledge": self.last_retrieved_knowledge,
+            "feature": new_feature,
+            "history": self.agent_executor.agent.history[-1],
+        }
+        self.traj[0]['details'].append(detail)
+        return (
+            f"\n\tReflection Agent Thought:\n{reflect_thought}"
+            f"\n\tError Point:\n{error_point}"
+            f"\n\tBack Correction Thought:\n{back_thought}"
+            f"\n\tBack Correction Action:\n{target}"
+            f"\n\tCurrent Viewpoint:\n{new_feature}"
+        )
+
+    def get_execution_history_for_induction(self) -> str:
+        lines = []
+        for idx, detail in enumerate(self.traj[0].get('details', []), 1):
+            thought = detail.get("acion_maker_thought") or detail.get("reflection_thought") or ""
+            action = detail.get("viewpointID", "")
+            observation = detail.get("history", "")
+            lines.append(
+                f"Step {idx}:\n"
+                f"Thought: {thought}\n"
+                f"Action: {action}\n"
+                f"Observation: {observation}"
+            )
+        return "\n\n".join(lines)
+
+    def run_inductive_update(self, init_ob: dict):
+        if (
+            not getattr(self.config, "use_inductive_agent", False)
+            or self.knowledge_library is None
+        ):
+            return None
+
+        cur_obs = self.env._get_obs()[0]
+        margin = getattr(self.config, "induction_success_margin", 3.0)
+        if cur_obs.get("distance", 0) < margin:
+            return None
+
+        history = self.get_execution_history_for_induction()
+        if not history:
+            return None
+
+        output = self.inductive_chain.run(
+            instruction=init_ob["instruction"],
+            ground_truth=json.dumps(init_ob["gt_path"], ensure_ascii=False),
+            history=history,
+        )
+        item, knowledge = self.parse_inductive_output(output)
+        added = self.knowledge_library.add_entry(
+            item,
+            knowledge,
+            metadata={
+                "instr_id": init_ob["instr_id"],
+                "path_id": init_ob["path_id"],
+                "scan": init_ob["scan"],
+            },
+        )
+        if added:
+            self.knowledge_library.save()
+        return {
+            "item": item,
+            "knowledge": knowledge,
+            "added": added,
+            "raw_output": output,
+        }
 
     def get_his_viewpoints(self) -> str:
         '''Return the history of visited viewpoints for back tracing.'''
@@ -352,7 +624,13 @@ class NavAgent(BaseAgent):
 
         action_prompt = PromptTemplate(
             template=ACTION_PROMPT,
-            input_variables=["action_plan", "observation", "history", "navigable_viewpoints"],
+            input_variables=[
+                "action_plan",
+                "observation",
+                "history",
+                "navigation_knowledge",
+                "navigable_viewpoints",
+            ],
         )
         history_prompt = PromptTemplate(
             template=HISTORY_PROMPT,
@@ -373,6 +651,7 @@ class NavAgent(BaseAgent):
             objects = cur_obs['objects']
             orientation = f'\nheading: {heading:.2f}, elevation: {elevation:.2f}'
             navigable = cur_obs['candidate']
+            candidate_ids = list(cur_obs['candidate'].keys())
             if self.config.use_relative_angle:
                 feature = self.modify_heading_angles(heading, feature, navigable, objects)
             if self.config.use_navigable:
@@ -386,6 +665,7 @@ class NavAgent(BaseAgent):
                     action_plan = action_plan, 
                     observation = feature, 
                     history = self.agent_executor.agent.history[-1], 
+                    navigation_knowledge = self.get_navigation_knowledge_context(),
                     navigable_viewpoints = navigable
                 )
                 # Parse LLM output, action is the next viewpoint ID
@@ -393,15 +673,21 @@ class NavAgent(BaseAgent):
             else:
                 action = args[0].strip(" ").strip('"').strip("'")
 
+            if (
+                getattr(self.config, "use_reflection_agent", False)
+                and action == getattr(self.config, "reflection_trigger_token", "-1")
+            ):
+                return self.run_reflection_correction(cur_obs)
+
             # Make the action in Simulator
-            if action not in self.env.env.sims[0].navigable_dict.keys():
+            if action not in candidate_ids:
                 # Update history
                 history = f'ViewpointID "{action}" is not valid, no action taken for the agent.'
                 self.agent_executor.agent.history.append(history)
                 if self.config.use_navigable:
-                    return f"\nViewpointID '{action}' is not valid, agent not moved. DO NOT fabricate nonexistent IDs. The navigable viewpoints you can choose from current viewpoints are: {[key for key in navigable.keys()]}.\n\tCurrent Viewpoint:\n{feature}\n\tNavigable Viewpoints:\n{navigable}"
+                    return f"\nViewpointID '{action}' is not valid, agent not moved. DO NOT fabricate nonexistent IDs. The navigable viewpoints you can choose from current viewpoints are: {candidate_ids}.\n\tCurrent Viewpoint:\n{feature}\n\tNavigable Viewpoints:\n{navigable}"
                 else:
-                    return f"\nViewpointID '{action}' is not valid, agent not moved. DO NOT fabricate nonexistent IDs. The navigable viewpoints you can choose from current viewpoints are: {[key for key in navigable.keys()]}.\n\tCurrent Viewpoint:\n{feature}"
+                    return f"\nViewpointID '{action}' is not valid, agent not moved. DO NOT fabricate nonexistent IDs. The navigable viewpoints you can choose from current viewpoints are: {candidate_ids}.\n\tCurrent Viewpoint:\n{feature}"
             else:
                 turned_angle, new_obs = self.make_equiv_action([action])
 
@@ -435,6 +721,7 @@ class NavAgent(BaseAgent):
                     "viewpointID": action,
                     "turned_angle": turned_angle,
                     "acion_maker_thought": thought,
+                    "navigation_knowledge": self.last_retrieved_knowledge,
                     "feature": new_feature,
                     "history": self.agent_executor.agent.history[-1],
                 }
@@ -442,6 +729,7 @@ class NavAgent(BaseAgent):
                 detail = {
                     "viewpointID": action,
                     "turned_angle": turned_angle,
+                    "navigation_knowledge": self.last_retrieved_knowledge,
                     "feature": new_feature,
                     "history": self.agent_executor.agent.history[-1],
                 }
@@ -576,7 +864,13 @@ class NavAgent(BaseAgent):
         if self.config.use_tool_chain:
             prompt = PromptTemplate(
                 template=VLN_ORCHESTRATOR_PROMPT,
-                input_variables=["action_plan", "init_observation", "observation", "agent_scratchpad"],
+                input_variables=[
+                    "action_plan",
+                    "init_observation",
+                    "navigation_knowledge",
+                    "observation",
+                    "agent_scratchpad",
+                ],
                 partial_variables={
                     "tool_names": ", ".join([tool.name for tool in tools]),
                     "tool_descriptions": "\n".join(
@@ -588,7 +882,12 @@ class NavAgent(BaseAgent):
             tools = [self.action_maker]
             prompt = PromptTemplate(
                 template=VLN_GPT4_PROMPT if self.config.llm_model_name == 'gpt-4' else VLN_GPT35_PROMPT,
-                input_variables=["action_plan", "init_observation", "agent_scratchpad"],
+                input_variables=[
+                    "action_plan",
+                    "init_observation",
+                    "navigation_knowledge",
+                    "agent_scratchpad",
+                ],
                 partial_variables={
                     "tool_names": ", ".join([tool.name for tool in tools]),
                     "tool_descriptions": "\n".join(
@@ -599,7 +898,12 @@ class NavAgent(BaseAgent):
         else:
             prompt = PromptTemplate(
                 template=VLN_ORCHESTRATOR_PROMPT,
-                input_variables=["action_plan", "init_observation", "agent_scratchpad"],
+                input_variables=[
+                    "action_plan",
+                    "init_observation",
+                    "navigation_knowledge",
+                    "agent_scratchpad",
+                ],
                 partial_variables={
                     "tool_names": ", ".join([tool.name for tool in tools]),
                     "tool_descriptions": "\n".join(
@@ -610,7 +914,8 @@ class NavAgent(BaseAgent):
         agent = VLNAgent(
             llm_chain=LLMChain(llm=self.llm, prompt=prompt),
             allowed_tools=[tool.name for tool in tools],
-            output_parser = self.output_parser
+            output_parser = self.output_parser,
+            knowledge_provider = self.get_navigation_knowledge_context,
         )
         return AgentExecutor.from_agent_and_tools(
             agent=agent, 
@@ -644,7 +949,10 @@ class NavAgent(BaseAgent):
         new_obs = self.env.step(actions)[0]
         new_heading = np.rad2deg(new_obs['heading'])
         # Record the trajectory
-        self.traj[0]['path'].append(self.env.env.sims[0].gmap.bfs_shortest_path(cur_obs['viewpoint'], actions[0])[1:])
+        shortest_path = self.env.env.sims[0].gmap.bfs_shortest_path(cur_obs['viewpoint'], actions[0])
+        if shortest_path is None:
+            shortest_path = [cur_obs['viewpoint'], actions[0]]
+        self.traj[0]['path'].append(shortest_path[1:])
         # Calculate the turned angle
         turned_angle = new_heading - cur_heading
         # Generate action description
@@ -682,6 +990,7 @@ class NavAgent(BaseAgent):
                 input = {
                     'action_plan': self.cur_action_plan,
                     'init_observation': init_ob['obs_summary'],
+                    'navigation_knowledge': self.get_navigation_knowledge_context(),
                     'observation': first_obs,
                 }
             else:
@@ -711,6 +1020,7 @@ class NavAgent(BaseAgent):
                 input = {
                     'action_plan': self.cur_action_plan,
                     'init_observation': init_observation,
+                    'navigation_knowledge': self.get_navigation_knowledge_context(),
                 }
             output = self.agent_executor(input)
 
@@ -724,5 +1034,8 @@ class NavAgent(BaseAgent):
                 thought = action.log
                 self.traj[i]['llm_thought'].append(thought)
                 self.traj[i]['llm_observation'].append(observation)
+            induced_knowledge = self.run_inductive_update(init_ob)
+            if induced_knowledge is not None:
+                self.traj[i]['induced_knowledge'] = induced_knowledge
 
         return self.traj

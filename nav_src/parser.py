@@ -41,6 +41,19 @@ def parse_args():
     parser.add_argument('--use_navigable', action='store_true', default=False)
     parser.add_argument('--use_single_action', action='store_true', default=True)
 
+    # KM-Nav config
+    parser.add_argument('--use_km_nav', action='store_true', default=False)
+    parser.add_argument('--use_knowledge_library', action='store_true', default=False)
+    parser.add_argument('--use_reflection_agent', action='store_true', default=False)
+    parser.add_argument('--use_inductive_agent', action='store_true', default=False)
+    parser.add_argument('--knowledge_file', type=str, default=None)
+    parser.add_argument('--knowledge_top_k', type=int, default=5)
+    parser.add_argument('--knowledge_min_score', type=float, default=0.05)
+    parser.add_argument('--knowledge_alpha', type=float, default=0.55)
+    parser.add_argument('--reflection_trigger_token', type=str, default='-1')
+    parser.add_argument('--reflection_max_steps', type=int, default=2)
+    parser.add_argument('--induction_success_margin', type=float, default=3.0)
+
     parser.add_argument('--detailed_output', action='store_true', default=True)
 
     # parser.add_argument('--valid_file', type=str, default='../datasets/R2R/exprs/4-R2R_val_unseen_instr/4-R2R_val_unseen_instr.json', help='valid file name')
@@ -55,6 +68,19 @@ def parse_args():
 
 def postprocess_args(args):
     ROOTDIR = args.root_dir
+
+    if args.use_km_nav:
+        args.use_knowledge_library = True
+        args.use_reflection_agent = True
+        args.use_inductive_agent = True
+
+    if args.use_inductive_agent:
+        args.use_knowledge_library = True
+
+    if args.knowledge_file is None:
+        args.knowledge_file = os.path.join(ROOTDIR, 'R2R', 'km_nav_knowledge.json')
+    elif not os.path.isabs(args.knowledge_file):
+        args.knowledge_file = os.path.join(ROOTDIR, args.knowledge_file)
 
     # Setup input paths
     args.obs_dir = os.path.join(ROOTDIR, 'R2R', 'observations_list_summarized')
